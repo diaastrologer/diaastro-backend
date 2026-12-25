@@ -49,6 +49,10 @@ ALLOWED_ORIGINS = os.getenv(
 
 CORS(app, origins=ALLOWED_ORIGINS, supports_credentials=True)
 
+# ── Free Kundli (no Gemini needed) ─────────────────────────────────────────────
+from kundli.routes import bp as kundli_bp
+app.register_blueprint(kundli_bp)
+
 # ── Load Agent ────────────────────────────────────────────────────────────────
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
