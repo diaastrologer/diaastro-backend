@@ -18,6 +18,8 @@ import sys
 import json
 import base64
 import logging
+import time
+import threading
 from datetime import datetime
 
 from flask import Flask, request, jsonify
@@ -48,6 +50,35 @@ ALLOWED_ORIGINS = os.getenv(
 ).split(',')
 
 CORS(app, origins=ALLOWED_ORIGINS, supports_credentials=True)
+app.config['MAX_CONTENT_LENGTH'] = 6 * 1024 * 1024
+
+# ── Request limits (in memory, per server process) ────────────────────────────
+# path: (per visitor per hour, all visitors per day)
+RATE_LIMITS = {'/ask': (10, 300), '/palm-reading': (6, 150), '/save-lead': (15, 500)}
+_hits = {}
+_hits_lock = threading.Lock()
+
+
+@app.before_request
+def limit_requests():
+    limit = RATE_LIMITS.get(request.path)
+    if not limit or request.method != 'POST':
+        return None
+    forwarded = request.headers.get('X-Forwarded-For', '')
+    visitor = forwarded.split(',')[0].strip() or request.remote_addr or 'unknown'
+    now = time.time()
+    with _hits_lock:
+        if len(_hits) > 5000:
+            for key in [k for k, v in _hits.items() if not v or now - v[-1] > 86400]:
+                del _hits[key]
+        mine = [t for t in _hits.get((request.path, visitor), []) if now - t < 3600]
+        everyone = [t for t in _hits.get((request.path, None), []) if now - t < 86400]
+        if len(mine) >= limit[0] or len(everyone) >= limit[1]:
+            return jsonify({'success': False, 'error': 'Too many requests. Please try again later or message us on WhatsApp.'}), 429
+        _hits[(request.path, visitor)] = mine + [now]
+        _hits[(request.path, None)] = everyone + [now]
+    return None
+
 
 # ── Free Kundli (no Gemini needed) ─────────────────────────────────────────────
 from kundli.routes import bp as kundli_bp
@@ -165,6 +196,7 @@ def save_lead():
     dob     = (data.get('dob') or '').strip()
     tob     = (data.get('tob') or '').strip()
     pob     = (data.get('pob') or '').strip()
+    extra   = (data.get('notes') or '').strip()[:400]
 
     if not name:
         return jsonify({'success': False, 'error': 'Name is required.'}), 400
@@ -179,6 +211,7 @@ def save_lead():
         'dob':       dob,
         'tob':       tob,
         'pob':       pob,
+        'notes':     extra,
         'timestamp': datetime.now().isoformat(),
         'source':    'website',
     }
@@ -196,7 +229,7 @@ def save_lead():
     with open(leads_file, 'w', encoding='utf-8') as f:
         json.dump(leads, f, indent=2, ensure_ascii=False)
 
-    logger.info(f"/save-lead | {name} | {phone} | feature={feature} | dob={dob} | pob={pob}")
+    logger.info(f"/save-lead | {name} | {phone} | feature={feature}")
 
     # ── 2. Forward to AI Agent → Google Sheets (fire-and-forget) ─────────────
     # Keeps leads.json as local backup while also syncing to Google Sheets.
@@ -211,29 +244,38 @@ def save_lead():
                 f"DOB: {dob}" if dob else '',
                 f"TOB: {tob}" if tob else '',
                 f"POB: {pob}" if pob else '',
+                extra,
             ]))
-            resp = _req.post(
-                f'{_agent_url}/ai-agent/save-lead',
-                json={
-                    'name':    name,
-                    'phone':   phone,
-                    'feature': feature,
-                    'source':  'website',
-                    'notes':   notes,
-                },
-                headers={'X-Agent-Secret': _agent_secret},
-                timeout=10,
-            )
-            result = resp.json()
-            if result.get('success'):
-                logger.info(f"Lead forwarded to agent \u2705 | {name} | {phone}")
+            # The agent sleeps on Render's free plan and can take a minute to wake.
+            # Retry only when it clearly did not receive the lead, to avoid duplicates.
+            for attempt in range(1, 5):
+                try:
+                    resp = _req.post(
+                        f'{_agent_url}/ai-agent/save-lead',
+                        json={
+                            'name':    name,
+                            'phone':   phone,
+                            'feature': feature,
+                            'source':  'website',
+                            'notes':   notes,
+                        },
+                        headers={'X-Agent-Secret': _agent_secret},
+                        timeout=(15, 90),
+                    )
+                except _req.exceptions.ConnectionError:
+                    resp = None
+                if resp is not None and resp.status_code not in (429, 502, 503):
+                    break
+                if attempt < 4:
+                    time.sleep(20 * attempt)
+            if resp is not None and resp.status_code == 200 and resp.json().get('success'):
+                logger.info(f"Lead forwarded to agent \u2705 | {name}")
             else:
-                logger.warning(f"Agent rejected lead | {result}")
+                logger.warning(f"Agent did not save lead | status={getattr(resp, 'status_code', None)}")
         except Exception as e:
             # Never raise — local leads.json is already saved as backup
             logger.warning(f"Lead agent-forward failed (local backup retained): {e}")
 
-    import threading
     threading.Thread(target=_forward_to_agent, daemon=True).start()
 
     return jsonify({'success': True, 'message': 'Lead saved successfully.'})
