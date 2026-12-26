@@ -27,7 +27,8 @@ def test_reference_profile():  # values seen on AstroSage
     p = c['panchang']
     assert (p['tithi'], p['paksha'], p['yoga'], p['karana'], p['vara']) == ('Panchami', 'Krishna', 'Shula', 'Taitila', 'Tuesday')
 
-def test_same_input_same_output():
+def test_same_input_same_output(monkeypatch):
+    monkeypatch.setattr(engine, 'transit', lambda *a: None)  # transit follows the clock
     a = engine.chart(datetime(1990, 1, 1, 6, 0), *DELHI, tz_name='Asia/Kolkata')
     assert a == engine.chart(datetime(1990, 1, 1, 6, 0), *DELHI, tz_name='Asia/Kolkata')
 

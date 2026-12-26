@@ -8,7 +8,7 @@ from skyfield.api import load, load_file, wgs84
 from skyfield.framelib import ecliptic_frame
 from skyfield.nutationlib import iau2000a_radians
 
-from . import vedic
+from . import charts, shadbala, vedic
 
 _DATA = os.path.join(os.path.dirname(__file__), 'data')
 _eph = load_file(os.path.join(_DATA, 'de421.bsp'))
@@ -71,6 +71,42 @@ def _ascendant(t, lat, lon):
                                   + math.tan(math.radians(lat)) * math.sin(eps))))
     return (asc - _sidereal_offset(t)) % 360
 
+def midheaven(utc, lon):
+    """Sidereal longitude of the MC."""
+    t = _time(utc)
+    deps = iau2000a_radians(t)[1]
+    T = (t.tt - 2451545.0) / 36525
+    eps = math.radians(23.439291111 - 0.013004167 * T) + deps
+    ramc = math.radians((t.gast * 15 + lon) % 360)
+    return (math.degrees(math.atan2(math.sin(ramc), math.cos(ramc) * math.cos(eps))) - _sidereal_offset(t)) % 360
+
+def _strength(utc, lat, lon, offset, lons, mc, ayan):
+    t = _time(utc)
+    declinations, sun_ra = {}, 0
+    for name, key in BODIES:
+        ra, dec, _ = _eph['earth'].at(t).observe(_eph[key]).apparent().radec(epoch='date')
+        declinations[name] = dec.degrees
+        if name == 'Sun':
+            sun_ra = ra.hours
+    hour_angle = ((t.gast - sun_ra) * 15 + lon) % 360  # 0 at local solar noon
+    return shadbala.shadbala(
+        lons, mc, centuries=(t.tt - 2451545.0) / 36525, ayanamsa=ayan,
+        utc=utc, lat=lat, lon=lon, offset_minutes=offset, eph=_eph, ts_of=_time,
+        sidereal_longitude=lambda when: _longitude(_time(when), 'sun'),
+        declinations=declinations, hour_angle=hour_angle)
+
+def transit(when, lat, lon, asc_sign, moon_sign):
+    """Planets at `when` (UTC), counted from the natal Lagna and Moon."""
+    lons, retro, _ = positions(when, lat, lon)
+    rows = []
+    for name in ('Sun', 'Moon', 'Mars', 'Mercury', 'Jupiter', 'Venus', 'Saturn', 'Rahu', 'Ketu'):
+        sign = vedic.sign_of(lons[name])
+        rows.append({'name': name, 'sign': vedic.SIGNS[sign], 'signIndex': sign, **vedic.dms(lons[name]),
+                     'nakshatra': vedic.nakshatra(lons[name]), 'retrograde': retro.get(name, False),
+                     'fromLagna': (sign - asc_sign) % 12 + 1, 'fromMoon': (sign - moon_sign) % 12 + 1})
+    return {'utc': when.strftime('%Y-%m-%d %H:%M:%S'), 'planets': rows,
+            'chart': {'ascendant': asc_sign, 'planets': {r['name']: r['signIndex'] for r in rows}}}
+
 def hindu_weekday(utc, lat, lon, offset_minutes):
     """Vara runs sunrise to sunrise."""
     local = utc + timedelta(minutes=offset_minutes)
@@ -118,9 +154,11 @@ def chart(local, lat, lon, tz_name=None, offset_minutes=None, fold=None):
         sign = (asc_sign + i) % 12
         houses.append({'house': i + 1, 'sign': vedic.SIGNS[sign], 'signIndex': sign, 'lord': vedic.SIGN_LORDS[sign],
                        'planets': [p['name'] for p in planets if p['house'] == i + 1]})
-    vargas = {f'd{n}': {'ascendant': vedic.varga_sign(lons['Asc'], n),
-                        'planets': {p['name']: vedic.varga_sign(lons[p['name']], n) for p in planets}}
-              for n in (1, 7, 9, 10, 12)}
+    vargas = {f'd{n}': {'ascendant': charts.varga_sign(lons['Asc'], n),
+                        'planets': {p['name']: charts.varga_sign(lons[p['name']], n) for p in planets}}
+              for n in charts.VARGAS}
+    mc = midheaven(utc, lon)
+    signs = {name: vedic.sign_of(value) for name, value in lons.items()}
 
     warnings = []
     for name in ('Asc', 'Moon'):
@@ -132,7 +170,11 @@ def chart(local, lat, lon, tz_name=None, offset_minutes=None, fold=None):
         warnings.append('Time zone records before 1970 can be unreliable. Please confirm the UTC offset.')
 
     moon, sun = planets[1], planets[0]
+    now = datetime.now(timezone.utc).replace(microsecond=0)
     return {
+        'chalit': charts.chalit(lons, mc), 'ashtakavarga': charts.ashtakavarga(signs),
+        'jaimini': charts.jaimini(lons, vargas), 'shadbala': _strength(utc, lat, lon, offset, lons, mc, ayan),
+        'transit': transit(now, lat, lon, asc_sign, moon['signIndex']),
         'ascendant': describe('Asc'), 'planets': planets, 'houses': houses, 'vargas': vargas,
         'moonSign': moon['sign'], 'sunSign': sun['sign'], 'nakshatra': moon['nakshatra'],
         'panchang': {**vedic.panchang(lons['Sun'], lons['Moon']),
